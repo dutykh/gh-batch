@@ -3043,6 +3043,32 @@ if describe "output: quiet, verbose and colour"; then
     gb config
     check "config: the settings and their source" "got: $OUTPUT" \
         "$( [ "$RC" -eq 0 ] && contains "$OUTPUT" "diverged" && contains "$OUTPUT" "default" && echo 0 || echo 1 )"
+    git config --global gh-batch.very-long-org-name.folder "very-long-org-name-folder-path"
+    OUTPUT=$(LC_ALL=C.UTF-8 "$GB" config --color always 2>&1); RC=$?
+    plain=$(printf '%s\n' "$OUTPUT" | sed "s/${esc}\[[0-9;]*m//g")
+    check "config: styled output shows headers and keeps long values aligned" "got: $plain" \
+        "$( [ "$RC" -eq 0 ] && contains "$OUTPUT" "${esc}[" && contains "$plain" "SETTING" && contains "$plain" "very-long-org-name in very-long-org-name-folder-path  git config" && echo 0 || echo 1 )"
+    git config --global --unset gh-batch.very-long-org-name.folder
+    OUTPUT=$(LC_ALL=C.UTF-8 "$GB" help --color always 2>&1); RC=$?
+    check "help: --color always styles the help banner and sections" "got: $OUTPUT" \
+        "$( [ "$RC" -eq 0 ] && contains "$OUTPUT" "${esc}[1;7;34m gh-batch " && contains "$OUTPUT" "COMMANDS" && echo 0 || echo 1 )"
+    gb help
+    check "help: piped help stays plain" "got: $OUTPUT" \
+        "$( [ "$RC" -eq 0 ] && ! contains "$OUTPUT" "${esc}[" && echo 0 || echo 1 )"
+    OUTPUT=$(LC_ALL=C.UTF-8 "$GB" fetch --color always "$A" 2>&1); RC=$?
+    plain=$(printf '%s\n' "$OUTPUT" | sed "s/${esc}\[[0-9;]*m//g")
+    check "output: --color always without COLUMNS keeps messages on one line and shows column headers" "got: $plain" \
+        "$( contains "$plain" "STATE" && contains "$plain" "REPOSITORY" && contains "$plain" "behind" && printf '%s\n' "$plain" | grep -q 'behind.*1 new commit' && echo 0 || echo 1 )"
+    commit "$A/same" long.txt "x" "A deliberately long commit subject that wraps cleanly across lines without ever duplicating text"
+    OUTPUT=$(LC_ALL=C.UTF-8 COLUMNS=55 "$GB" log --color always "$A" 2>&1); RC=$?
+    plain=$(printf '%s\n' "$OUTPUT" | sed "s/${esc}\[[0-9;]*m//g")
+    dups=$(printf '%s\n' "$plain" | grep -c 'duplicating')
+    check "output: wrapped log subject uses tree elbow and never duplicates continuation text" "dups=$dups: $plain" \
+        "$( [ "$RC" -eq 0 ] && [ "$dups" -eq 1 ] && contains "$plain" "╰ " && echo 0 || echo 1 )"
+    OUTPUT=$(LC_ALL=C.UTF-8 "$GB" fetch status --color always "$A" 2>&1); RC=$?
+    plain=$(printf '%s\n' "$OUTPUT" | sed "s/${esc}\[[0-9;]*m//g")
+    check "output: chained commands show step badges on styled terminals" "got: $plain" \
+        "$( contains "$plain" "[1/2]" && contains "$plain" "[2/2]" && echo 0 || echo 1 )"
 fi
 
 # ---------------------------------------------------------------------------

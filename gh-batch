@@ -31,7 +31,7 @@ set -uo pipefail
 
 : "${HOME:=/}"
 
-GH_BATCH_VERSION="1.7.0"
+GH_BATCH_VERSION="1.8.0"
 PROG="gh-batch"
 
 TAB=$(printf '\t')
@@ -223,24 +223,38 @@ PLAN_PUBLIC=0
 USE_COLOUR=0
 STYLED=0                  # colours, signs and bold type on the screen
 UNICODE=0                 # the terminal shows UTF-8: signs instead of letters
-C_GOOD=""                 # what was done
-C_INFO=""                 # what waits
-C_BAD=""                  # what needs the user
-C_DIM=""                  # what matters less
+C_GOOD=""                 # what was done (green)
+C_GOOD_BOLD=""            # positive emphasis (bold green)
+C_SYNC=""                 # incoming or planned work (cyan)
+C_INFO=""                 # local work waiting (amber)
+C_WARN=""                 # warnings and kept-aside notices (bold amber)
+C_STATE=""                # branch or tracking states (blue)
+C_BAD=""                  # what needs the user (bold red)
+C_DIM=""                  # what matters less (faint)
+C_RULE=""                 # rules, gutters and table chrome (faint blue)
 C_BOLD=""
 C_TITLE=""                # the band that opens a report: the program and its command
+C_STEP=""                 # step badge in a chained command line
 C_HEAD=""                 # the title of a part of the report
 C_NAME=""                 # the name of a repository
 C_BRANCHNAME=""
 C_CMD=""                  # a command to type
+C_CMD_BOLD=""             # a command name or highlighted option
 C_HASH=""                 # a commit, in the yellow of git
-C_PUBLIC=""
+C_PUBLIC_PILL=""          # high-visibility PUBLIC badge
 C_BULLET=""
 C_OFF=""
 BULLET="-"                # the sign of an item in a list
 GUTTER="|"                # the line that holds the details of a repository together
+GUTTER_END='`'            # the closing elbow on the last detail of a repository
+RULE_CH="-"               # horizontal hairline character
+ACCENT_BAR="|"            # left accent bar for callout lists
+PROMPT_CH=">"             # prompt indicator for interactive questions
+BAR_FILL="#"              # filled progress bar segment
+BAR_EMPTY="-"             # empty progress bar segment
 SCREEN_W=0                # the width of the terminal, where long lines are cut; 0 for a pipe
 NAME_WIDTH=12
+TABLE_HEAD_SHOWN=0        # whether the column header was printed for the current section
 PROGRESS=0
 SPIN_I=0
 SPIN_U=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
@@ -293,11 +307,50 @@ redact() {
         -e 's#\(://[^/@:[:space:]]*\):[^/@[:space:]]*@#\1:<hidden>@#g'
 }
 
-warn() { printf '%s: warning: %s\n' "$PROG" "$*" | redact >&2; }
+stderr_styled() {
+    case "$COLOR_MODE" in
+        always) return 0 ;;
+        never)  return 1 ;;
+        *)
+            [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]
+            return $?
+            ;;
+    esac
+}
+
+stderr_utf8() {
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+        *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;;
+    esac
+    return 1
+}
+
+warn() {
+    local msg
+    msg=$(printf '%s' "$*" | redact)
+    if stderr_styled; then
+        if stderr_utf8; then
+            printf '\033[1;33m⚠\033[0m \033[1m%s:\033[0m \033[1;33mwarning:\033[0m %s\n' "$PROG" "$msg" >&2
+        else
+            printf '\033[1;33m!\033[0m \033[1m%s:\033[0m \033[1;33mwarning:\033[0m %s\n' "$PROG" "$msg" >&2
+        fi
+    else
+        printf '%s: warning: %s\n' "$PROG" "$msg" >&2
+    fi
+}
 
 die() {
-    local code="$1"; shift
-    printf '%s: error: %s\n' "$PROG" "$*" | redact >&2
+    local code="$1" msg; shift
+    msg=$(printf '%s' "$*" | redact)
+    if stderr_styled; then
+        if stderr_utf8; then
+            printf '\033[1;31m✗\033[0m \033[1m%s:\033[0m \033[1;31merror:\033[0m %s\n' "$PROG" "$msg" >&2
+        else
+            printf '\033[1;31mx\033[0m \033[1m%s:\033[0m \033[1;31merror:\033[0m %s\n' "$PROG" "$msg" >&2
+        fi
+    else
+        printf '%s: error: %s\n' "$PROG" "$msg" >&2
+    fi
     exit "$code"
 }
 
@@ -1021,7 +1074,7 @@ fit_names() {
     done
     [ "$NAME_WIDTH" -gt 40 ] && NAME_WIDTH=40
     if [ "$SCREEN_W" -gt 0 ]; then
-        limit=$(( SCREEN_W - 77 ))
+        limit=$(( SCREEN_W - 62 ))
         [ "$limit" -lt 12 ] && limit=12
         [ "$NAME_WIDTH" -gt "$limit" ] && NAME_WIDTH=$limit
     fi
@@ -1171,7 +1224,7 @@ pool() {
     # pool FUNCTION DIR RENDER: run FUNCTION on every repository with $JOBS
     # workers and hand each result to RENDER in the order of the folders.
     local fn="$1" dir="$2" render="$3" count="${#REPOS[@]}" jobs="$JOBS"
-    local w=0 next=0 alive pid pids=() killed=0
+    local w=0 next=0 alive pid pids=() killed=0 done_n=0 _rf
     mkdir -p "$TMP/$dir"
     [ "$jobs" -gt "$count" ] && jobs=$count
     while [ "$w" -lt "$jobs" ]; do
@@ -1207,7 +1260,14 @@ pool() {
             fi
             continue
         fi
-        progress_show "$next" "$count"
+        if [ "$PROGRESS" -eq 1 ]; then
+            done_n=0
+            for _rf in "$TMP/$dir"/*.res; do
+                [ -e "$_rf" ] && done_n=$(( done_n + 1 ))
+            done
+            [ "$done_n" -lt "$next" ] && done_n=$next
+            progress_show "$done_n" "$count" "${NAMES[$next]:-}"
+        fi
         sleep 0.1
     done
     for pid in ${pids[@]+"${pids[@]}"}; do
@@ -1272,9 +1332,12 @@ state_label() {
 state_class() {
     case "$1" in
         updated|rebased|merged|reset|pushed|committed|cloned|tidied|ok) printf 'good' ;;
-        uptodate|level|clean|present|skipped|nothing|healthy) printf 'dim' ;;
-        ahead|behind|pending|stash|localonly|noupstream|detached|planned|active|warning) printf 'info' ;;
-        *)                                         printf 'bad' ;;
+        uptodate|level|clean|present|skipped|nothing|healthy)           printf 'dim' ;;
+        behind|planned|active)                                          printf 'sync' ;;
+        ahead|pending|stash)                                            printf 'info' ;;
+        warning)                                                        printf 'warn' ;;
+        localonly|noupstream|detached)                                  printf 'state' ;;
+        *)                                                              printf 'bad' ;;
     esac
 }
 
@@ -1344,26 +1407,30 @@ setup_colour() {
             ;;
         *) die "$EX_USAGE" "the choices for --color are auto, always and never, not '$COLOR_MODE'" ;;
     esac
-    # The sixteen colours of the terminal, so that the output follows its
-    # theme, light or dark. Their parts are those of Tokyo Night and of
-    # most themes: blue for the titles and the bullets, magenta for the
-    # branches, cyan for what is typed, green, yellow and red for what was
-    # done, what waits and what needs the user. The band of the first line
-    # is the blue of the theme behind its own background colour, so that it
-    # reads on a dark theme as on a light one.
+    # The sixteen colours of the terminal, tuned for Tokyo Night Moon while
+    # adapting to any light or dark theme: blue for titles, rules and bullets;
+    # cyan for incoming/planned work and commands; magenta for branches and
+    # PUBLIC badges; green, amber and coral-red for done, waiting and attention.
     if [ "$USE_COLOUR" -eq 1 ]; then
         C_GOOD=$(printf '\033[32m')
+        C_GOOD_BOLD=$(printf '\033[1;32m')
+        C_SYNC=$(printf '\033[36m')
         C_INFO=$(printf '\033[33m')
+        C_WARN=$(printf '\033[1;33m')
+        C_STATE=$(printf '\033[34m')
         C_BAD=$(printf '\033[1;31m')
         C_DIM=$(printf '\033[2m')
+        C_RULE=$(printf '\033[2;34m')
         C_BOLD=$(printf '\033[1m')
         C_TITLE=$(printf '\033[1;7;34m')
+        C_STEP=$(printf '\033[2;36m')
         C_HEAD=$(printf '\033[1;34m')
         C_NAME=$(printf '\033[1m')
         C_BRANCHNAME=$(printf '\033[35m')
         C_CMD=$(printf '\033[36m')
+        C_CMD_BOLD=$(printf '\033[1;36m')
         C_HASH=$(printf '\033[33m')
-        C_PUBLIC=$(printf '\033[1;35m')
+        C_PUBLIC_PILL=$(printf '\033[1;7;35m')
         C_BULLET=$(printf '\033[34m')
         C_OFF=$(printf '\033[0m')
     fi
@@ -1374,9 +1441,21 @@ setup_colour() {
     esac
     BULLET="-"
     GUTTER="|"
+    GUTTER_END='`'
+    RULE_CH="-"
+    ACCENT_BAR="|"
+    PROMPT_CH=">"
+    BAR_FILL="#"
+    BAR_EMPTY="-"
     if [ "$UNICODE" -eq 1 ]; then
         BULLET="•"
         GUTTER="│"
+        GUTTER_END="╰"
+        RULE_CH="─"
+        ACCENT_BAR="▎"
+        PROMPT_CH="▸"
+        BAR_FILL="━"
+        BAR_EMPTY="─"
     fi
     # On a terminal a long line is cut at a space and goes on under its
     # column, instead of running back to the left edge. A pipe and the copy
@@ -1386,7 +1465,7 @@ setup_colour() {
     width=""
     if [ -t 1 ]; then
         width=$(stty size 2>/dev/null < /dev/tty)
-        width=${width#* }
+        width=${width##* }
         is_uint "$width" || width=$(tput cols 2>/dev/null)
         is_uint "$width" || width=${COLUMNS:-}
     elif [ "$USE_COLOUR" -eq 1 ]; then
@@ -1411,6 +1490,7 @@ mark() {
         diverged)              u='⇅'; a='x' ;;
         planned)               u='→'; a='>' ;;
         warning)               u='⚠'; a='!' ;;
+        kept)                  u='◆'; a='*' ;;
         pending|stash|active)  u='●'; a='*' ;;
         localonly|noupstream|detached) u='○'; a='o' ;;
         uptodate|level|clean|nothing|present|skipped) u='·'; a='-' ;;
@@ -1422,15 +1502,47 @@ mark() {
 class_colour() {
     # class_colour STATE -> the colour of the class of the state
     case "$(state_class "$1")" in
-        good) printf '%s' "$C_GOOD" ;;
-        info) printf '%s' "$C_INFO" ;;
-        dim)  printf '%s' "$C_DIM" ;;
-        *)    printf '%s' "$C_BAD" ;;
+        good)  printf '%s' "$C_GOOD" ;;
+        sync)  printf '%s' "$C_SYNC" ;;
+        info)  printf '%s' "$C_INFO" ;;
+        warn)  printf '%s' "$C_WARN" ;;
+        state) printf '%s' "$C_STATE" ;;
+        dim)   printf '%s' "$C_DIM" ;;
+        *)     printf '%s' "$C_BAD" ;;
     esac
 }
 
+rule_width() {
+    # rule_width -> width of horizontal hairline rules, never wider than SCREEN_W
+    local w=68
+    if [ "$SCREEN_W" -gt 0 ]; then
+        w=$SCREEN_W
+        [ "$w" -gt 84 ] && w=84
+    fi
+    printf '%s' "$w"
+}
+
+repeat_ch() {
+    # repeat_ch N CHAR -> CHAR repeated N times without subshells
+    local n="$1" ch="$2" out=""
+    while [ "$n" -gt 0 ]; do
+        if [ $(( n & 1 )) -eq 1 ]; then
+            out="$out$ch"
+        fi
+        n=$(( n >> 1 ))
+        [ "$n" -gt 0 ] && ch="$ch$ch"
+    done
+    printf '%s' "$out"
+}
+
+put_rule() {
+    [ "$STYLED" -eq 1 ] && [ "$QUIET" -eq 0 ] && [ "$PORCELAIN" -eq 0 ] || return 0
+    printf '%s%s%s\n' "$C_RULE" "$(repeat_ch "$(rule_width)" "$RULE_CH")" "$C_OFF"
+}
+
 progress_show() {
-    local frame
+    local done_n="$1" total="$2" current="${3:-}" frame pct=0 bar_w=18 fill=0 empty=0
+    local bar="" elapsed=0 tail="" avail=0 used=0 max_w=78
     [ "$PROGRESS" -eq 1 ] || return 0
     if [ "$UNICODE" -eq 1 ]; then
         frame=${SPIN_U[$(( SPIN_I % 10 ))]}
@@ -1438,7 +1550,38 @@ progress_show() {
         frame=${SPIN_A[$(( SPIN_I % 4 ))]}
     fi
     SPIN_I=$(( SPIN_I + 1 ))
-    printf '\r\033[K  %s%s%s %s %sof %s%s' "$C_BULLET" "$frame" "$C_OFF" "$1" "$C_DIM" "$2" "$C_OFF" >&2
+    [ "$total" -gt 0 ] && pct=$(( done_n * 100 / total ))
+    if [ "$SCREEN_W" -gt 0 ]; then
+        max_w=$(( SCREEN_W - 2 ))
+    fi
+    if [ "$max_w" -lt 44 ]; then
+        bar_w=0
+    elif [ "$max_w" -lt 64 ]; then
+        bar_w=10
+    fi
+    if [ "$bar_w" -gt 0 ]; then
+        [ "$total" -gt 0 ] && fill=$(( done_n * bar_w / total ))
+        [ "$fill" -gt "$bar_w" ] && fill=$bar_w
+        empty=$(( bar_w - fill ))
+        if [ "$STYLED" -eq 1 ]; then
+            bar=" $C_BULLET$(repeat_ch "$fill" "$BAR_FILL")$C_RULE$(repeat_ch "$empty" "$BAR_EMPTY")$C_OFF "
+        else
+            bar=" [$(repeat_ch "$fill" "$BAR_FILL")$(repeat_ch "$empty" "$BAR_EMPTY")] "
+        fi
+    fi
+    elapsed=$(( SECONDS - RUN_START ))
+    [ "$elapsed" -ge 2 ] && tail=" ${elapsed}s"
+    used=$(( 4 + bar_w + (bar_w > 0 ? 2 : 0) + ${#done_n} + 1 + ${#total} + 6 + ${#tail} ))
+    avail=$(( max_w - used ))
+    if [ -n "$current" ] && [ "$avail" -ge 8 ]; then
+        current="  $(clip "$current" "$avail")"
+    else
+        current=""
+    fi
+    printf '\r\033[K  %s%s%s%s %s%s%s%s/%s%s  %s%3d%%%s%s%s%s' \
+        "$C_SYNC" "$frame" "$C_OFF" "$bar" \
+        "$C_BOLD" "$done_n" "$C_OFF" "$C_DIM" "$total" "$C_OFF" \
+        "$C_DIM" "$pct" "$current" "$tail" "$C_OFF" "" >&2
 }
 
 progress_clear() {
@@ -1449,8 +1592,15 @@ progress_clear() {
 progress_note() {
     # progress_note TEXT: what a question to GitHub is about, shown while
     # the answer is awaited and wiped by progress_clear.
+    local frame
     [ "$PROGRESS" -eq 1 ] || return 0
-    printf '\r\033[K  %s%s%s' "$C_DIM" "$1" "$C_OFF" >&2
+    if [ "$UNICODE" -eq 1 ]; then
+        frame=${SPIN_U[$(( SPIN_I % 10 ))]}
+    else
+        frame=${SPIN_A[$(( SPIN_I % 4 ))]}
+    fi
+    SPIN_I=$(( SPIN_I + 1 ))
+    printf '\r\033[K  %s%s%s %s%s%s' "$C_SYNC" "$frame" "$C_OFF" "$C_DIM" "$1" "$C_OFF" >&2
 }
 
 put() {
@@ -1476,6 +1626,8 @@ put_styled() {
 spaces() { printf '%*s' "$1" ''; }
 
 as_is() { printf '%s' "$1"; }
+
+style_dim() { printf '%s%s%s' "$C_DIM" "$1" "$C_OFF"; }
 
 wrap() {
     # wrap ROOM NEXT TEXT -> TEXT cut at its spaces into lines, the first
@@ -1525,12 +1677,12 @@ wrap() {
 }
 
 screen_lines() {
-    # screen_lines LEAD WIDTH NEXT HANG STYLE TEXT: TEXT on the screen after
-    # LEAD, which takes WIDTH columns. A text too long for the terminal is
-    # cut at spaces and goes on after NEXT, which takes HANG columns, so
-    # that it stays in its column. STYLE names the function that colours
-    # each piece of the text.
-    local lead="$1" width="$2" next="$3" hang="$4" style="$5" text="$6" line first=1
+    # screen_lines LEAD WIDTH NEXT HANG STYLE TEXT [CONT_STYLE]: TEXT on the
+    # screen after LEAD, which takes WIDTH columns. A text too long for the
+    # terminal is cut at spaces and goes on after NEXT, which takes HANG
+    # columns, so that it stays in its column. STYLE colours the first line
+    # and CONT_STYLE (default: STYLE) colours wrapped continuation lines.
+    local lead="$1" width="$2" next="$3" hang="$4" style="$5" text="$6" cont="${7:-$5}" line first=1
     if [ "$SCREEN_W" -eq 0 ] || [ $(( width + ${#text} )) -le "$SCREEN_W" ]; then
         printf '%s%s\n' "$lead" "$("$style" "$text")"
         return 0
@@ -1540,7 +1692,7 @@ screen_lines() {
             printf '%s%s\n' "$lead" "$("$style" "$line")"
             first=0
         else
-            printf '%s%s\n' "$next" "$("$style" "$line")"
+            printf '%s%s\n' "$next" "$("$cont" "$line")"
         fi
     done <<EOF
 $(wrap $(( SCREEN_W - width )) $(( SCREEN_W - hang )) "$text")
@@ -1570,14 +1722,55 @@ title_band() {
 }
 
 put_title() {
-    # put_title TEXT: a line that heads a part of the report.
-    put_styled "$1" "$C_HEAD$1$C_OFF"
+    # put_title TEXT: a line that heads a part of the report. On a styled
+    # terminal, framed with subtle horizontal rule strokes.
+    local plain="$1" label="${1%:}" w fill styled
+    TABLE_HEAD_SHOWN=0
+    if [ "$STYLED" -eq 1 ]; then
+        w=$(rule_width)
+        fill=$(( w - ${#label} - 4 ))
+        if [ "$fill" -ge 3 ]; then
+            styled="$C_RULE$(repeat_ch 2 "$RULE_CH")$C_OFF $C_HEAD$label$C_OFF $C_RULE$(repeat_ch "$fill" "$RULE_CH")$C_OFF"
+        else
+            styled="$C_HEAD$plain$C_OFF"
+        fi
+        put_styled "$plain" "$styled"
+    else
+        put_styled "$plain" "$C_HEAD$plain$C_OFF"
+    fi
+}
+
+style_name_inline() {
+    # style_name_inline NAME -> parent/ dim, leaf bold (or plain bold)
+    local name="$1" dir leaf
+    case "$name" in
+        */*)
+            dir="${name%/*}/"
+            leaf="${name##*/}"
+            printf '%s%s%s%s%s%s' "$C_DIM" "$dir" "$C_OFF" "$C_NAME" "$leaf" "$C_OFF"
+            ;;
+        *)
+            printf '%s%s%s' "$C_NAME" "$name" "$C_OFF"
+            ;;
+    esac
+}
+
+style_name_col() {
+    # style_name_col NAME WIDTH DIM -> NAME padded to WIDTH with dim dir prefix
+    local name="$1" width="$2" is_dim="$3" pad
+    if [ "$is_dim" -eq 1 ]; then
+        printf '%s%-*s%s' "$C_DIM" "$width" "$name" "$C_OFF"
+        return 0
+    fi
+    pad=$(( width - ${#name} ))
+    [ "$pad" -lt 0 ] && pad=0
+    printf '%s%s' "$(style_name_inline "$name")" "$(spaces "$pad")"
 }
 
 style_strong() {
     # style_strong TEXT -> TEXT in bold, its PUBLIC in the colour of the mark
     local t="$1"
-    t=${t//PUBLIC/$C_PUBLIC"PUBLIC"$C_OFF$C_BOLD}
+    t=${t//PUBLIC/$C_PUBLIC_PILL" PUBLIC "$C_OFF$C_BOLD}
     printf '%s%s%s' "$C_BOLD" "$t" "$C_OFF"
 }
 
@@ -1598,7 +1791,7 @@ put_item() {
     styled="  $sign "
     if [ -n "$name" ]; then
         lead="$lead$name: "
-        styled="$styled$C_NAME$name$C_OFF: "
+        styled="$styled$(style_name_inline "$name"): "
     fi
     put_wrapped "$lead" "$styled" 4 as_is "$text"
 }
@@ -1625,11 +1818,25 @@ put_command() {
     put_styled "$pad$2 $3" "$pad$C_DIM$2$C_OFF $C_CMD$3$C_OFF"
 }
 
+highlight_refs() {
+    # highlight_refs TEXT -> highlight .git/gh-batch/... and refs/gh-batch/... in C_CMD
+    local rest="$1" out="" m
+    while [[ $rest =~ (\.git/gh-batch/[^[:space:],;\)\(]+|refs/gh-batch/[^[:space:],;\)\(]+) ]]; do
+        m=${BASH_REMATCH[1]}
+        out="$out${rest%%"$m"*}$C_CMD$m$C_OFF"
+        rest=${rest#*"$m"}
+    done
+    printf '%s%s' "$out" "$rest"
+}
+
 style_message() {
-    # style_message TEXT -> the message of a repository, its marks coloured
+    # style_message TEXT -> the message of a repository, its marks and paths coloured
     local t="$1"
-    t=${t//\[PUBLIC\]/[$C_PUBLIC"PUBLIC"$C_OFF]}
+    t=$(highlight_refs "$t")
+    t=${t//\[PUBLIC\]/$C_PUBLIC_PILL" PUBLIC "$C_OFF}
     t=${t//NOT committed/$C_BAD"NOT committed"$C_OFF}
+    t=${t//(git pull --rebase)/$C_DIM"("$C_OFF$C_CMD"git pull --rebase"$C_OFF$C_DIM")"$C_OFF}
+    t=${t//(git stash pop)/$C_DIM"("$C_OFF$C_CMD"git stash pop"$C_OFF$C_DIM")"$C_OFF}
     printf '%s' "$t"
 }
 
@@ -1642,12 +1849,31 @@ command_detail() {
     return 1
 }
 
+style_file_path() {
+    # style_file_path PATH -> dim parent directory, crisp filename
+    local lead_sp="" path="$1" dir leaf
+    while [ "${path# }" != "$path" ]; do
+        lead_sp="$lead_sp "
+        path=${path# }
+    done
+    case "$path" in
+        */*)
+            dir="${path%/*}/"
+            leaf="${path##*/}"
+            printf '%s%s%s%s%s' "$lead_sp" "$C_DIM" "$dir" "$C_OFF" "$leaf"
+            ;;
+        *)
+            printf '%s%s' "$lead_sp" "$path"
+            ;;
+    esac
+}
+
 style_detail() {
     # style_detail LINE -> a line of detail: the commit at its start in the
     # colour of git, the label of a command faint and the command in the
     # colour of what is typed, the word for a change in the colour of its
     # state, the level of a finding in its own.
-    local line="$1" word rest
+    local line="$1" word rest styled_rest
     if [ "$EXEC_OUTPUT" -eq 1 ]; then
         printf '%s' "$line"
         return 0
@@ -1663,13 +1889,32 @@ style_detail() {
     word=${line%% *}
     rest=${line#"$word"}
     case "$word" in
-        new)              printf '%s%s%s%s' "$C_GOOD" "$word" "$C_OFF" "$rest" ;;
-        changed)          printf '%s%s%s%s' "$C_INFO" "$word" "$C_OFF" "$rest" ;;
-        deleted|conflict) printf '%s%s%s%s' "$C_BAD" "$word" "$C_OFF" "$rest" ;;
-        warning:)         printf '%s%s%s%s' "$C_INFO" "$word" "$C_OFF" "$rest" ;;
-        problem:)         printf '%s%s%s%s' "$C_BAD" "$word" "$C_OFF" "$rest" ;;
+        new)              printf '%s%s%s%s' "$C_GOOD" "$word" "$C_OFF" "$(style_file_path "$rest")" ;;
+        changed)          printf '%s%s%s%s' "$C_INFO" "$word" "$C_OFF" "$(style_file_path "$rest")" ;;
+        deleted|conflict) printf '%s%s%s%s' "$C_BAD" "$word" "$C_OFF" "$(style_file_path "$rest")" ;;
+        warning:)
+            styled_rest=$(highlight_refs "$rest")
+            styled_rest=${styled_rest//git remote set-url/$C_CMD"git remote set-url"$C_OFF}
+            styled_rest=${styled_rest//gh-batch tidy/$C_CMD"gh-batch tidy"$C_OFF}
+            printf '%s%s%s%s' "$C_WARN" "$word" "$C_OFF" "$styled_rest"
+            ;;
+        problem:)
+            printf '%s%s%s%s' "$C_BAD" "$word" "$C_OFF" "$(highlight_refs "$rest")"
+            ;;
         *)                printf '%s%s%s' "$C_DIM" "$line" "$C_OFF" ;;
     esac
+}
+
+detail_is_dim() {
+    local line="$1" word
+    [ "$EXEC_OUTPUT" -eq 1 ] && return 1
+    [[ $line =~ ^([0-9a-f]{7,40})[[:space:]]+ ]] && return 1
+    command_detail "$line" && return 1
+    word=${line%% *}
+    case "$word" in
+        new|changed|deleted|conflict|warning:|problem:) return 1 ;;
+    esac
+    return 0
 }
 
 style_log() {
@@ -1689,13 +1934,42 @@ style_log() {
     printf '%s%s%s  %s%s%s  %s%s' "$C_DIM" "$when" "$C_OFF" "$C_HASH" "$commit" "$C_OFF" "$rest" "$author"
 }
 
+style_log_cont() {
+    # Continuation lines of a wrapped "log" commit: never re-split the
+    # subject into time/hash/subject, only dim a trailing or standalone "(Author)".
+    local line="$1" author=""
+    if [ "$ALL_AUTHORS" -eq 1 ]; then
+        case "$line" in
+            "("*")")        printf '%s%s%s' "$C_DIM" "$line" "$C_OFF"; return 0 ;;
+            *"  ("*")")     author="  $C_DIM(${line##*  (}$C_OFF"; line=${line%  (*} ;;
+            *" ("*")")      author=" $C_DIM(${line##* (}$C_OFF"; line=${line% (*} ;;
+        esac
+    fi
+    printf '%s%s' "$line" "$author"
+}
+
+put_table_header() {
+    # put_table_header: subtle uppercase column headers printed once before
+    # the first repository row of a section on a styled terminal.
+    local line
+    [ "$STYLED" -eq 1 ] && [ "$QUIET" -eq 0 ] && [ "$PORCELAIN" -eq 0 ] || return 0
+    [ "$TABLE_HEAD_SHOWN" -eq 0 ] || return 0
+    TABLE_HEAD_SHOWN=1
+    line=$(printf '  %-15s %-*s  %-8s  %s' "STATE" "$NAME_WIDTH" "REPOSITORY" "BRANCH" "DETAILS")
+    if [ "$SCREEN_W" -gt 0 ] && [ "${#line}" -gt "$SCREEN_W" ]; then
+        line=$(printf '  %-15s %-*s  %-8s' "STATE" "$NAME_WIDTH" "REPOSITORY" "BRANCH")
+        [ "${#line}" -gt "$SCREEN_W" ] && line=${line:0:$SCREEN_W}
+    fi
+    printf '%s%s%s\n' "$C_RULE" "$line" "$C_OFF"
+}
+
 put_repo() {
     # put_repo STATE ATTENTION NAME BRANCH MESSAGE: the line of a
     # repository, in columns: its state, its name, its branch, the message.
     # On a terminal a long message goes on under its column, or under the
     # name when the column is too narrow for it.
     local state="$1" attention="$2" name="$3" branch="$4" message="$5" label colour plain
-    local name_colour branch_colour lead width hang style
+    local is_dim=0 branch_colour lead width hang style
     label=$(state_label "$state")
     plain=$(printf '  %-13s %-*s  %-8s %s' "$label" "$NAME_WIDTH" "$name" "$branch" "$message")
     plain=${plain%"${plain##*[! ]}"}
@@ -1708,44 +1982,47 @@ put_repo() {
         printf '%s\n' "$plain"
         return 0
     fi
+    put_table_header
     lead=$(printf '  %-13s %-*s  %-8s ' "$label" "$NAME_WIDTH" "$name" "$branch")
     width=${#lead}
     hang=16
     if [ "$STYLED" -eq 1 ]; then
         colour=$(class_colour "$state")
-        name_colour=$C_NAME
         branch_colour=$C_BRANCHNAME
         if [ "$colour" = "$C_DIM" ]; then
-            name_colour=$C_DIM
+            is_dim=1
             branch_colour=$C_DIM
         fi
-        lead=$(printf '  %s%s %-13s%s %s%-*s%s  %s%-8s%s ' "$colour" "$(mark "$state")" "$label" "$C_OFF" \
-            "$name_colour" "$NAME_WIDTH" "$name" "$C_OFF" "$branch_colour" "$branch" "$C_OFF")
-        width=$(( width + 2 ))
+        lead=$(printf '  %s%s %-13s%s %s  %s%-8s%s  ' "$colour" "$(mark "$state")" "$label" "$C_OFF" \
+            "$(style_name_col "$name" "$NAME_WIDTH" "$is_dim")" "$branch_colour" "$branch" "$C_OFF")
+        width=$(( width + 3 ))
         hang=18
     fi
-    [ $(( SCREEN_W - width )) -ge 40 ] && hang=$width
+    [ "$SCREEN_W" -gt 0 ] && [ $(( SCREEN_W - width )) -ge 40 ] && hang=$width
     style=as_is
     [ "$STYLED" -eq 1 ] && style=style_message
     # A message that does not fit beside a long name or on a narrow
     # terminal starts on the next line, under the name, rather than leave
     # a few words alone there.
-    if [ -n "$message" ] && [ "$hang" -lt "$width" ] && [ $(( width + ${#message} )) -gt "$SCREEN_W" ]; then
+    if [ "$SCREEN_W" -gt 0 ] && [ -n "$message" ] && [ "$hang" -lt "$width" ] && [ $(( width + ${#message} )) -gt "$SCREEN_W" ]; then
         printf '%s\n' "${lead%"${lead##*[! ]}"}"
         screen_lines "$(spaces "$hang")" "$hang" "$(spaces "$hang")" "$hang" "$style" "$message"
+        return 0
+    fi
+    if [ -z "$message" ]; then
+        printf '%s\n' "${lead%"${lead##*[! ]}"}"
         return 0
     fi
     screen_lines "$lead" "$width" "$(spaces "$hang")" "$hang" "$style" "$message"
 }
 
 put_detail() {
-    # put_detail TEXT ATTENTION [STYLE]: a line under the line of its
-    # repository. The copy and a pipe get it indented; a terminal that
-    # shows colours gets it under the name, after a faint line that holds
-    # the details of the repository together, and cut at spaces when it
-    # is long, unless it is a command to type or what a command of the
-    # user wrote, which stay whole.
-    local text="$1" style="${3:-style_detail}" lead
+    # put_detail TEXT ATTENTION [STYLE] [IS_LAST]: a line under the line of
+    # its repository. The copy and a pipe get it indented; a styled terminal
+    # gets it under the name, connected by a subtle tree gutter (│ / ╰), and
+    # cut at spaces when it is long, unless it is a command to type or what
+    # a command of the user wrote, which stay whole.
+    local text="$1" style="${3:-style_detail}" is_last="${4:-0}" lead next cont
     [ -n "$TMP" ] && printf '        %s\n' "$text" >> "$TMP/report.txt"
     [ "$QUIET" -eq 0 ] || [ "$2" = 1 ] || return 0
     if [ "$STYLED" -eq 0 ]; then
@@ -1756,12 +2033,28 @@ put_detail() {
         fi
         return 0
     fi
-    lead="$(spaces 18)$C_DIM$GUTTER$C_OFF "
+    if [ "$is_last" -eq 1 ]; then
+        lead="$(spaces 18)$C_RULE$GUTTER_END$C_OFF "
+        next="$(spaces 20)"
+    else
+        lead="$(spaces 18)$C_RULE$GUTTER$C_OFF "
+        next="$lead"
+    fi
     if [ "$EXEC_OUTPUT" -eq 1 ] || command_detail "$text"; then
         printf '%s%s\n' "$lead" "$("$style" "$text")"
-    else
-        screen_lines "$lead" 20 "$lead" 20 "$style" "$text"
+        return 0
     fi
+    cont=$style
+    if [ "$style" = "style_log" ]; then
+        cont=style_log_cont
+    elif [ "$style" = "style_detail" ]; then
+        if detail_is_dim "$text"; then
+            cont=style_dim
+        else
+            cont=as_is
+        fi
+    fi
+    screen_lines "$lead" 20 "$next" 20 "$style" "$text" "$cont"
 }
 
 read_record() {
@@ -1788,10 +2081,13 @@ read_record() {
 print_record() {
     # print_record INDEX: the line of the repository read by read_record,
     # and the lines of detail under it.
-    local idx="$1" line
+    local idx="$1" i=0 n="${#REC_lines[@]}" is_last
     put_repo "$REC_state" "$REC_attention" "${NAMES[$idx]}" "$REC_branch" "$REC_message"
-    for line in ${REC_lines[@]+"${REC_lines[@]}"}; do
-        put_detail "$(printf '%s' "$line" | redact)" "$REC_attention"
+    while [ "$i" -lt "$n" ]; do
+        is_last=0
+        [ $(( i + 1 )) -eq "$n" ] && is_last=1
+        put_detail "$(printf '%s' "${REC_lines[$i]}" | redact)" "$REC_attention" style_detail "$is_last"
+        i=$(( i + 1 ))
     done
     return 0
 }
@@ -1837,15 +2133,20 @@ EOF
 header() {
     # header [NOTE]: the first line of a report, and NOTE on a line of its
     # own under it. On a terminal the program and its command open the
-    # line in a coloured band, and NOTE stands under the words after it.
-    local count note="${1:-}"
+    # line in a coloured band, followed by a subtle hairline rule.
+    local count_prefix note="${1:-}" step_badge=""
     [ "$PORCELAIN" -eq 1 ] && return 0
-    count="$(plural "${#REPOS[@]}" repository) under $ROOT_LABEL"
-    put_styled "$PROG $COMMAND: $count" "$(title_band "$PROG $COMMAND") $count"
+    TABLE_HEAD_SHOWN=0
+    count_prefix="$(plural "${#REPOS[@]}" repository) under "
+    if [ -n "${GH_BATCH_STEP:-}" ]; then
+        step_badge="  ${C_STEP}[$GH_BATCH_STEP]${C_OFF}"
+    fi
+    put_styled "$PROG $COMMAND: $count_prefix$ROOT_LABEL" \
+        "$(title_band "$PROG $COMMAND") $count_prefix$C_CMD$ROOT_LABEL$C_OFF$step_badge"
     if [ -n "$note" ]; then
         put_styled "$note" "$(spaces $(( ${#PROG} + ${#COMMAND} + 4 )))$C_DIM$note$C_OFF"
     fi
-    put ""
+    put_styled "" "$C_RULE$(repeat_ch "$(rule_width)" "$RULE_CH")$C_OFF"
 }
 
 tally_colour() {
@@ -1861,8 +2162,7 @@ tally_colour() {
 put_list() {
     # put_list TITLE COLOUR SIGN ITEM...: what a few repositories have in
     # common, at the end of the report, each item "NAME<US>WORDS": on one
-    # line for one item, as a list for more. TITLE is in COLOUR on the
-    # screen, after SIGN when there is one, and so are the bullets.
+    # line for one item, as a list with a left accent bar for more.
     local title="$1" colour="$2" sign="$3" item name words lead
     shift 3
     lead="$colour$title$C_OFF"
@@ -1870,14 +2170,14 @@ put_list() {
     if [ "$#" -eq 1 ]; then
         name=${1%%"$US"*}
         words=${1#*"$US"}
-        put_styled "$title $name ($words)." "$lead $C_NAME$name$C_OFF ($words)."
+        put_styled "$title $name ($words)." "$lead $(style_name_inline "$name") $C_DIM($words)$C_OFF."
         return 0
     fi
     put_styled "$title" "$lead"
     for item in "$@"; do
         name=${item%%"$US"*}
         words=${item#*"$US"}
-        put_styled "  $BULLET $name ($words)" "  $colour$BULLET$C_OFF $C_NAME$name$C_OFF ($words)"
+        put_styled "  $BULLET $name ($words)" "  $colour$ACCENT_BAR$C_OFF $(style_name_inline "$name") $C_DIM($words)$C_OFF"
     done
     return 0
 }
@@ -1886,35 +2186,43 @@ summary() {
     # The end of a report: how many repositories, and in which states, on
     # one line for a single state and as a list, one sign each, for more;
     # then what was kept aside and what needs the user.
-    local state var n states=() phrase elapsed when="" head item needs=() gap="none"
+    local state var n states=() phrase elapsed when_styled="" head item needs=() gap="none" max_w=1 num rest_phrase
     [ "$PORCELAIN" -eq 1 ] && return 0
     for state in $STATE_ORDER; do
         var="N_$state"
         n=${!var:-0}
-        [ "$n" -gt 0 ] && states+=("$state")
+        if [ "$n" -gt 0 ]; then
+            states+=("$state")
+            [ "${#n}" -gt "$max_w" ] && max_w=${#n}
+        fi
     done
     # On the screen a run of some length says how long it took; the plain
     # text, which a program or a notification may compare, does not depend
     # on the clock.
     elapsed=$(( SECONDS - RUN_START ))
-    [ "$elapsed" -ge 2 ] && when=" in $elapsed s"
+    [ "$elapsed" -ge 2 ] && when_styled=" $C_DIM(${elapsed}s)$C_OFF"
     head=$(plural "$TOTAL" repository)
-    # A blank line parts the summary from the lines above it, and only from
-    # them: the header already ends with one.
-    [ "$SHOWN" -eq 1 ] && put ""
+    # A blank line (or hairline rule on a styled terminal) parts the summary
+    # from the lines above it, and only from them: the header already ends
+    # with one.
+    [ "$SHOWN" -eq 1 ] && put_styled "" "$C_RULE$(repeat_ch "$(rule_width)" "$RULE_CH")$C_OFF"
     if [ "${#states[@]}" -eq 0 ]; then
-        put_styled "$head: nothing to report." "$C_HEAD$head$when$C_OFF: nothing to report."
+        put_styled "$head: nothing to report." "$C_HEAD$head$C_OFF$when_styled: ${C_DIM}nothing to report.$C_OFF"
     elif [ "${#states[@]}" -eq 1 ]; then
         state=${states[0]}
         var="N_$state"
         phrase=$(state_phrase "$state" "${!var}")
-        put_styled "$head: $phrase." "$C_HEAD$head$when$C_OFF: $(tally_colour "$state")$phrase$C_OFF."
+        put_styled "$head: $phrase." \
+            "$(class_colour "$state")$(mark "$state")$C_OFF $C_HEAD$head$C_OFF$when_styled: $(tally_colour "$state")$phrase$C_OFF."
     else
-        put_styled "$head:" "$C_HEAD$head$when$C_OFF:"
+        put_styled "$head:" "$C_HEAD$head$C_OFF$when_styled:"
         for state in "${states[@]}"; do
             var="N_$state"
-            phrase=$(state_phrase "$state" "${!var}")
-            put_styled "  $BULLET $phrase" "  $(class_colour "$state")$(mark "$state")$C_OFF $(tally_colour "$state")$phrase$C_OFF"
+            num=${!var}
+            phrase=$(state_phrase "$state" "$num")
+            rest_phrase=${phrase#"$num"}
+            put_styled "  $BULLET $phrase" \
+                "  $(class_colour "$state")$(mark "$state")$C_OFF $(tally_colour "$state")$(printf '%*s%s' "$max_w" "$num" "$rest_phrase")$C_OFF"
         done
     fi
     # When one of the parts that follow the count is a list, a blank line
@@ -1926,7 +2234,7 @@ summary() {
     # and nothing needs to be done, but it is worth knowing.
     if [ "${#KEPT_LIST[@]}" -gt 0 ]; then
         [ -z "$gap" ] && put ""
-        put_list "Kept aside:" "$C_INFO" "" "${KEPT_LIST[@]}"
+        put_list "Kept aside:" "$C_WARN" "$(mark kept)" "${KEPT_LIST[@]}"
     fi
     if [ "${#ATTENTION_LIST[@]}" -gt 0 ]; then
         for item in "${ATTENTION_LIST[@]}"; do
@@ -1937,7 +2245,7 @@ summary() {
     fi
     if [ "$STOP" -eq 1 ]; then
         [ -z "$gap" ] && put ""
-        put_styled "The run was stopped before the end." "${C_INFO}The run was stopped before the end.$C_OFF"
+        put_styled "The run was stopped before the end." "${C_WARN}$(mark warning) The run was stopped before the end.$C_OFF"
     fi
     return 0
 }
@@ -4610,7 +4918,13 @@ confirmed() {
     if ! answered; then
         die "$EX_USAGE" "this run changes repositories: confirm it at a terminal, or add --yes"
     fi
-    printf '%sProceed?%s [Y/n] ' "$C_HEAD" "$C_OFF" >&2
+    if [ "$STYLED" -eq 1 ]; then
+        printf '%s%s%s %sProceed?%s %s[%s%sY%s%s/n]%s ' \
+            "$C_SYNC" "$PROMPT_CH" "$C_OFF" "$C_HEAD" "$C_OFF" \
+            "$C_DIM" "$C_OFF" "$C_GOOD_BOLD" "$C_OFF" "$C_DIM" "$C_OFF" >&2
+    else
+        printf 'Proceed? [Y/n] ' >&2
+    fi
     ASKING=1
     since=$SECONDS
     IFS= read -r answer || answer="n"
@@ -4674,6 +4988,7 @@ reset_tally() {
     done
     TOTAL=0
     SHOWN=0
+    TABLE_HEAD_SHOWN=0
     ATTENTION_LIST=()
     KEPT_LIST=()
 }
@@ -4751,7 +5066,13 @@ ask_commit_message() {
     if ! answered; then
         die "$EX_USAGE" "this run commits in the repositories: confirm it at a terminal, or add --yes"
     fi
-    printf '%sCommit message%s [%s%s%s], or - to do nothing: ' "$C_HEAD" "$C_OFF" "$C_BOLD" "$proposed" "$C_OFF" >&2
+    if [ "$STYLED" -eq 1 ]; then
+        printf '%s%s%s %sCommit message%s %s[%s%s%s%s%s], or - to do nothing:%s ' \
+            "$C_SYNC" "$PROMPT_CH" "$C_OFF" "$C_HEAD" "$C_OFF" \
+            "$C_DIM" "$C_OFF" "$C_CMD_BOLD" "$proposed" "$C_OFF" "$C_DIM" "$C_OFF" >&2
+    else
+        printf 'Commit message [%s], or - to do nothing: ' "$proposed" >&2
+    fi
     ended=0
     ASKING=1
     since=$SECONDS
@@ -5547,8 +5868,14 @@ ask_folder() {
     printf '%s of the organisation %s %s missing here.\n' \
         "$(plural "$missing" repository)" "$(organisation_title "$owner")" "$verb" >&2
     while :; do
-        printf '%sFolder for the organisation under %s%s [%s%s%s], or - to leave it out: ' \
-            "$C_HEAD" "$(short_path "$DEST")" "$C_OFF" "$C_BOLD" "$shown" "$C_OFF" >&2
+        if [ "$STYLED" -eq 1 ]; then
+            printf '%s%s%s %sFolder for the organisation under %s%s %s[%s%s%s%s%s], or - to leave it out:%s ' \
+                "$C_SYNC" "$PROMPT_CH" "$C_OFF" "$C_HEAD" "$(short_path "$DEST")" "$C_OFF" \
+                "$C_DIM" "$C_OFF" "$C_CMD_BOLD" "$shown" "$C_OFF" "$C_DIM" "$C_OFF" >&2
+        else
+            printf 'Folder for the organisation under %s [%s], or - to leave it out: ' \
+                "$(short_path "$DEST")" "$shown" >&2
+        fi
         answer=""
         ended=0
         ASKING=1
@@ -5948,22 +6275,26 @@ do_clone() {
 }
 
 show_clone_plan() {
-    local i=0 line size="" mark_colour
+    local i=0 line size="" mark_styled
     if [ "$C_TOTAL_KB" -ge 1024 ]; then
         size=" (about $(megabytes "$C_TOTAL_KB"))"
     elif [ "$C_TOTAL_KB" -gt 0 ]; then
         size=" (under 1 MB)"
     fi
     put_todo "Plan: clone $(plural "${#REPOS[@]}" repository) into $(short_path "$DEST")$size"
+    if [ "$STYLED" -eq 1 ] && [ "$QUIET" -eq 0 ] && [ "${#REPOS[@]}" -gt 0 ]; then
+        printf '%s  %-2s%-*s  %-8s  %s%s\n' "$C_RULE" "" "$NAME_WIDTH" "REPOSITORY" "ACCESS" "SIZE" "$C_OFF"
+    fi
     while [ "$i" -lt "${#REPOS[@]}" ]; do
         size=$( [ "${C_SIZE[$i]}" -gt 0 ] && megabytes "${C_SIZE[$i]}" )
         line=$(printf '  %-*s  %-8s %s' "$NAME_WIDTH" "${NAMES[$i]}" "${C_MARK[$i]}" "$size")
         case "${C_MARK[$i]}" in
-            PUBLIC) mark_colour=$C_PUBLIC ;;
-            *)      mark_colour=$C_DIM ;;
+            PUBLIC) mark_styled=$(printf '%s PUBLIC %s' "$C_PUBLIC_PILL" "$C_OFF") ;;
+            *)      mark_styled=$(printf '%s%-8s%s' "$C_DIM" "${C_MARK[$i]}" "$C_OFF") ;;
         esac
         put_styled "${line%"${line##*[! ]}"}" \
-            "$(printf '  %s%s%s %s%-*s%s  %s%-8s%s %s%s%s' "$C_INFO" "$(mark planned)" "$C_OFF" "$C_NAME" "$NAME_WIDTH" "${NAMES[$i]}" "$C_OFF" "$mark_colour" "${C_MARK[$i]}" "$C_OFF" "$C_DIM" "$size" "$C_OFF")"
+            "$(printf '  %s%s%s %s  %s  %s%s%s' "$C_SYNC" "$(mark planned)" "$C_OFF" \
+                "$(style_name_col "${NAMES[$i]}" "$NAME_WIDTH" 0)" "$mark_styled" "$C_DIM" "$size" "$C_OFF")"
         i=$(( i + 1 ))
     done
     return 0
@@ -6036,9 +6367,11 @@ cmd_clone() {
         # The counts that follow concern the repositories that the filters
         # kept, which the first words say when they kept fewer.
         [ "$C_WANTED" -lt "$C_LISTED" ] && note="$note, $C_WANTED of them selected"
+        local clone_step=""
+        [ -n "${GH_BATCH_STEP:-}" ] && clone_step="  ${C_STEP}[$GH_BATCH_STEP]${C_OFF}"
         put_styled "$PROG clone: $note; $C_PRESENT already under $(short_path "$DEST"), ${#REPOS[@]} to clone" \
-            "$(title_band "$PROG clone") $note; $C_PRESENT already under $(short_path "$DEST"), ${#REPOS[@]} to clone"
-        put ""
+            "$(title_band "$PROG clone") $note; $C_PRESENT already under $C_CMD$(short_path "$DEST")$C_OFF, ${#REPOS[@]} to clone$clone_step"
+        put_styled "" "$C_RULE$(repeat_ch "$(rule_width)" "$RULE_CH")$C_OFF"
         for note in ${C_NOTES[@]+"${C_NOTES[@]}"}; do
             put_wrapped "  note: " "  ${C_INFO}note:$C_OFF " 8 as_is "$note"
         done
@@ -6161,6 +6494,7 @@ EOF
 render_log() {
     # render_log INDEX FILE: the commits of one repository, oldest first.
     local idx="$1" kind a b c d e state="" branch="" message="" n=0 shown=0 line limit=50 width=100
+    local log_lines=() k=0 total_shown=0 is_last=0
     if [ "$LONG" -eq 1 ]; then
         limit=1000000
         width=1000000
@@ -6193,10 +6527,19 @@ render_log() {
         shown=$n
         line="$b  $c  $(clip "$e" "$width")"
         [ "$ALL_AUTHORS" -eq 1 ] && line="$line  ($d)"
-        put_detail "$line" 0 style_log
+        log_lines+=("$line")
     done < "$2"
-    if [ "$PORCELAIN" -eq 0 ] && [ "$n" -gt "$shown" ]; then
-        put_detail "... and $(( n - shown )) more (all of them with --long)" 0
+    if [ "$PORCELAIN" -eq 0 ]; then
+        total_shown=${#log_lines[@]}
+        while [ "$k" -lt "$total_shown" ]; do
+            is_last=0
+            [ $(( k + 1 )) -eq "$total_shown" ] && [ "$n" -le "$shown" ] && is_last=1
+            put_detail "${log_lines[$k]}" 0 style_log "$is_last"
+            k=$(( k + 1 ))
+        done
+        if [ "$n" -gt "$shown" ]; then
+            put_detail "... and $(( n - shown )) more (all of them with --long)" 0 style_detail 1
+        fi
     fi
     return 0
 }
@@ -6217,13 +6560,13 @@ cmd_log() {
     header ""
     pool do_log log render_log
     if [ "$PORCELAIN" -eq 0 ]; then
-        [ "$LOG_COMMITS" -gt 0 ] && put ""
+        [ "$LOG_COMMITS" -gt 0 ] && put_styled "" "$C_RULE$(repeat_ch "$(rule_width)" "$RULE_CH")$C_OFF"
         if [ "$LOG_COMMITS" -eq 0 ]; then
             put_styled "No commit $period in the $(plural "$TOTAL" repository) under $ROOT_LABEL." \
-                "${C_DIM}No commit $period in the $(plural "$TOTAL" repository) under $ROOT_LABEL.$C_OFF"
+                "${C_DIM}$(mark clean) No commit $period in the $(plural "$TOTAL" repository) under $ROOT_LABEL.$C_OFF"
         else
             put_styled "$(plural "$LOG_COMMITS" commit) in $(plural "$LOG_REPOS" repository) $period." \
-                "$C_HEAD$(plural "$LOG_COMMITS" commit) in $(plural "$LOG_REPOS" repository) $period$C_OFF."
+                "$C_SYNC$(mark active)$C_OFF $C_HEAD$(plural "$LOG_COMMITS" commit) in $(plural "$LOG_REPOS" repository) $period$C_OFF."
         fi
     fi
     [ "$STOP" -eq 1 ] && exit "$EX_INTERRUPT"
@@ -7184,6 +7527,8 @@ cmd_list() {
             fi
         elif [ "$ABSOLUTE" -eq 1 ]; then
             printf '%s\n' "$REPO"
+        elif [ "$STYLED" -eq 1 ]; then
+            printf '%s\n' "$(style_name_inline "${NAMES[$i]}")"
         else
             printf '%s\n' "${NAMES[$i]}"
         fi
@@ -7200,22 +7545,63 @@ first_remote_url() {
 }
 
 setting_row() {
-    # setting_row NAME VALUE SOURCE: one line of "config"
-    if [ "$STYLED" -eq 1 ]; then
-        printf '  %s%-12s%s %-30s %s%s%s\n' "$C_CMD" "$1" "$C_OFF" "$2" "$C_DIM" "$3" "$C_OFF"
-    else
-        printf '  %-12s %-30s %s\n' "$1" "$2" "$3"
+    # setting_row NAME VALUE SOURCE: record one line of "config"
+    CFG_ROW_K+=("$1")
+    CFG_ROW_V+=("$2")
+    CFG_ROW_S+=("$3")
+}
+
+setting_gap() {
+    CFG_ROW_K+=("")
+    CFG_ROW_V+=("")
+    CFG_ROW_S+=("")
+}
+
+print_config_row() {
+    local k="$1" v="$2" s="$3" vw="$4" vc="" sc="$C_DIM" pad
+    if [ "$STYLED" -eq 0 ]; then
+        [ -n "$k" ] || return 0
+        printf '  %-12s %-*s  %s\n' "$k" "$vw" "$v" "$s"
+        return 0
     fi
+    if [ -z "$k" ]; then
+        printf '\n'
+        return 0
+    fi
+    case "$s" in
+        "git config")
+            sc=$C_GOOD
+            case "$v" in
+                true)  vc=$C_GOOD_BOLD ;;
+                false) vc=$C_INFO ;;
+                *)     vc=$C_BOLD ;;
+            esac
+            ;;
+        environment*|"command line")
+            sc=$C_INFO
+            vc=$C_WARN
+            ;;
+        *)
+            sc=$C_DIM
+            case "$v" in
+                true)                         vc=$C_GOOD ;;
+                false|"(none)"|"(the current folder)") vc=$C_DIM ;;
+                *)                            vc="" ;;
+            esac
+            ;;
+    esac
+    pad=$(( vw - ${#v} ))
+    [ "$pad" -lt 0 ] && pad=0
+    printf '  %s%-12s%s %s%s%s%s  %s%s%s\n' \
+        "$C_CMD" "$k" "$C_OFF" \
+        "$vc" "$v" "$C_OFF" "$(spaces "$pad")" \
+        "$sc" "$s" "$C_OFF"
 }
 
 cmd_config() {
-    local root i=0
+    local root i=0 vw=26 n k v s has_owners=0
+    CFG_ROW_K=(); CFG_ROW_V=(); CFG_ROW_S=()
     setup_colour
-    if [ "$STYLED" -eq 1 ]; then
-        printf '%s settings in force\n\n' "$(title_band "$PROG $GH_BATCH_VERSION")"
-    else
-        printf '%s %s, settings in force\n\n' "$PROG" "$GH_BATCH_VERSION"
-    fi
     if [ -n "${GH_BATCH_ROOT:-}" ]; then
         setting_row "root" "$GH_BATCH_ROOT" "environment (GH_BATCH_ROOT)"
     elif [ "${#CFG_ROOTS[@]}" -gt 0 ]; then
@@ -7228,6 +7614,10 @@ cmd_config() {
     setting_row "depth" "$DEPTH" "$SRC_depth"
     setting_row "jobs" "$JOBS" "$SRC_jobs"
     setting_row "timeout" "$TIMEOUT s" "$SRC_timeout"
+    for root in ${CFG_EXCLUDE[@]+"${CFG_EXCLUDE[@]}"}; do
+        setting_row "exclude" "$root" "git config"
+    done
+    setting_gap
     setting_row "diverged" "$DIVERGED" "$SRC_diverged"
     setting_row "conflicts" "$CONFLICTS" "$SRC_conflicts"
     setting_row "commit" "$( [ "$COMMIT" -eq 1 ] && printf 'true' || printf 'false' )" "$SRC_commit"
@@ -7236,23 +7626,58 @@ cmd_config() {
     setting_row "machine" "$MACHINE_NAME" "$SRC_machine"
     setting_row "maxFileSize" "$MAX_FILE_MB MB" "$SRC_maxfile"
     setting_row "maxNewFiles" "$MAX_NEW_FILES" "$SRC_maxnew"
+    setting_gap
     setting_row "notify" "${NOTIFY_CMD:-(none)}" "$SRC_notify"
     setting_row "notifyOn" "$NOTIFY_ON" "$SRC_notifyon"
-    for root in ${CFG_EXCLUDE[@]+"${CFG_EXCLUDE[@]}"}; do
-        setting_row "exclude" "$root" "git config"
-    done
+    setting_gap
     setting_row "orgs" "$( [ "$ORGS" -eq 1 ] && printf 'true' || printf 'false' )" "$SRC_orgs"
     # What the settings say of single owners, for "clone".
     while [ "$i" -lt "${#CFG_OWNERS[@]}" ]; do
-        [ -n "${CFG_OWNER_FOLDER[$i]}" ] &&
+        if [ -n "${CFG_OWNER_FOLDER[$i]}" ]; then
             setting_row "folder" "${CFG_OWNERS[$i]} in ${CFG_OWNER_FOLDER[$i]}" "git config"
-        [ "${CFG_OWNER_SKIP[$i]}" = "1" ] &&
+            has_owners=1
+        fi
+        if [ "${CFG_OWNER_SKIP[$i]}" = "1" ]; then
             setting_row "skip" "${CFG_OWNERS[$i]}" "git config"
+            has_owners=1
+        fi
         i=$(( i + 1 ))
     done
-    printf '\n%sA setting is changed with:%s %sgit config --global gh-batch.NAME VALUE%s\n' "$C_DIM" "$C_OFF" "$C_CMD" "$C_OFF"
-    printf '%sThe folder of an owner, for clone:%s %sgit config --global gh-batch.OWNER.folder NAME%s\n' "$C_DIM" "$C_OFF" "$C_CMD" "$C_OFF"
-    printf '%sThe record of what the tool moved is kept in%s %s\n' "$C_DIM" "$C_OFF" "$(short_path "$STATE_DIR")"
+    # Compute value column width so long values never collide with the source column.
+    i=0; n=${#CFG_ROW_V[@]}
+    while [ "$i" -lt "$n" ]; do
+        v=${CFG_ROW_V[$i]}
+        [ "${#v}" -gt "$vw" ] && vw=${#v}
+        i=$(( i + 1 ))
+    done
+    if [ "$SCREEN_W" -gt 0 ] && [ $(( 18 + vw + 14 )) -gt "$SCREEN_W" ]; then
+        vw=$(( SCREEN_W - 32 ))
+        [ "$vw" -lt 18 ] && vw=18
+    fi
+    if [ "$STYLED" -eq 1 ]; then
+        printf '%s %ssettings in force%s\n' "$(title_band "$PROG $GH_BATCH_VERSION")" "$C_DIM" "$C_OFF"
+        put_rule
+        printf '%s  %-12s %-*s  %s%s\n' "$C_RULE" "SETTING" "$vw" "VALUE" "SOURCE" "$C_OFF"
+    else
+        printf '%s %s, settings in force\n\n' "$PROG" "$GH_BATCH_VERSION"
+    fi
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        k=${CFG_ROW_K[$i]}; v=${CFG_ROW_V[$i]}; s=${CFG_ROW_S[$i]}
+        print_config_row "$k" "$v" "$s" "$vw"
+        i=$(( i + 1 ))
+    done
+    if [ "$STYLED" -eq 1 ]; then
+        put_rule
+        printf '  %sChange a setting:%s     %sgit config --global gh-batch.NAME VALUE%s\n' "$C_DIM" "$C_OFF" "$C_CMD" "$C_OFF"
+        printf '  %sClone owner folder:%s   %sgit config --global gh-batch.OWNER.folder NAME%s\n' "$C_DIM" "$C_OFF" "$C_CMD" "$C_OFF"
+        printf '  %sMove journal:%s         %s%s%s\n' "$C_DIM" "$C_OFF" "$C_CMD" "$(short_path "$STATE_DIR")" "$C_OFF"
+    else
+        printf '\nA setting is changed with: git config --global gh-batch.NAME VALUE\n'
+        printf 'The folder of an owner, for clone: git config --global gh-batch.OWNER.folder NAME\n'
+        printf 'The record of what the tool moved is kept in %s\n' "$(short_path "$STATE_DIR")"
+    fi
+    [ "$has_owners" -ge 0 ] || true
     exit "$EX_OK"
 }
 
@@ -7822,26 +8247,132 @@ owners, gh-batch.OWNER.folder and gh-batch.OWNER.skip, are listed too.
 EOF
 }
 
+render_help() {
+    # render_help: apply Tokyo Night Moon styling to a help page when STYLED=1.
+    # Plain text (pipes, --no-color, NO_COLOR) passes straight through untouched.
+    local line lineno=0 section="" w fill
+    local re_top_comma='^([^,]+), (.*)$'
+    local re_top_cmd='^([^ ]+ [^ ]+) (.*)$'
+    local re_sec='^[A-Z][A-Z ]+(\(.*\))?$'
+    local re_cmd='^  ([a-z]+)(  +)(.*)$'
+    local re_opt='^([ ]+(-[a-zA-Z], )?--?[a-z0-9-]+)( [A-Z][A-Z0-9|_-]*)?(  +)(.*)$'
+    local re_set_git='^  (git config --global [^ ]+ [^ ]+)(  +)(.*)$'
+    local re_set_key='^  (gh-batch\.[a-zA-Z0-9._-]+( [A-Za-z|]+)?)(  +)(.*)$'
+    local re_ex='^([ ]+)('"$PROG"' .*)$'
+    local re_case='^  (problems|warnings)(   +)(.*)$'
+    local re_subopt='^(                                )(report|rebase|merge)(  +)(.*)$'
+    w=$(rule_width)
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$(( lineno + 1 ))
+        if [ "$lineno" -eq 1 ]; then
+            if [[ $line =~ $re_top_comma ]]; then
+                printf '%s %s%s%s\n' "$(title_band "${BASH_REMATCH[1]}")" "$C_DIM" "${BASH_REMATCH[2]}" "$C_OFF"
+            elif [[ $line =~ $re_top_cmd ]]; then
+                printf '%s %s%s%s\n' "$(title_band "${BASH_REMATCH[1]}")" "$C_CMD" "${BASH_REMATCH[2]}" "$C_OFF"
+            else
+                printf '%s\n' "$(title_band "$line")"
+            fi
+            printf '%s%s%s\n' "$C_RULE" "$(repeat_ch "$w" "$RULE_CH")" "$C_OFF"
+            continue
+        fi
+        if [ "$lineno" -eq 2 ] && [ -z "$line" ]; then
+            continue
+        fi
+        if [[ $line =~ $re_sec ]]; then
+            case "$line" in
+                COMMANDS)          section="COMMANDS" ;;
+                *OPTIONS*)         section="OPTIONS" ;;
+                SETTINGS*)         section="SETTINGS" ;;
+                "EXIT STATUS")     section="EXIT" ;;
+                *)                 section="OTHER" ;;
+            esac
+            fill=$(( w - ${#line} - 4 ))
+            if [ "$fill" -ge 3 ]; then
+                printf '%s%s%s %s%s%s %s%s%s\n' \
+                    "$C_RULE" "$(repeat_ch 2 "$RULE_CH")" "$C_OFF" \
+                    "$C_HEAD" "$line" "$C_OFF" \
+                    "$C_RULE" "$(repeat_ch "$fill" "$RULE_CH")" "$C_OFF"
+            else
+                printf '%s%s%s\n' "$C_HEAD" "$line" "$C_OFF"
+            fi
+            continue
+        fi
+        if [ "$section" = "COMMANDS" ] && [[ $line =~ $re_cmd ]]; then
+            printf '  %s%s%s%s%s\n' "$C_CMD_BOLD" "${BASH_REMATCH[1]}" "$C_OFF" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+            continue
+        fi
+        if [ "$section" = "OPTIONS" ] && [[ $line =~ $re_opt ]]; then
+            printf '%s%s%s%s%s%s%s%s\n' \
+                "$C_CMD" "${BASH_REMATCH[1]}" "$C_OFF" \
+                "$C_INFO" "${BASH_REMATCH[3]}" "$C_OFF" \
+                "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
+            continue
+        fi
+        if [ "$section" = "SETTINGS" ]; then
+            if [[ $line =~ $re_set_git ]]; then
+                printf '  %s%s%s%s%s\n' "$C_CMD" "${BASH_REMATCH[1]}" "$C_OFF" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+                continue
+            elif [[ $line =~ $re_set_key ]]; then
+                printf '  %s%s%s%s%s\n' "$C_CMD" "${BASH_REMATCH[1]}" "$C_OFF" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
+                continue
+            fi
+        fi
+        if [ "$section" = "EXIT" ]; then
+            line=${line//  0 /  $C_GOOD_BOLD"0"$C_OFF }
+            line=${line//, 1 /, $C_BAD"1"$C_OFF }
+            line=${line//, 2 /, $C_INFO"2"$C_OFF }
+            line=${line//  3 /  $C_INFO"3"$C_OFF }
+            line=${line//, 130 /, $C_DIM"130"$C_OFF }
+            printf '%s\n' "$line"
+            continue
+        fi
+        if [[ $line =~ $re_ex ]]; then
+            printf '%s%s%s%s\n' "${BASH_REMATCH[1]}" "$C_CMD" "${BASH_REMATCH[2]}" "$C_OFF"
+            continue
+        fi
+        if [[ $line =~ $re_case ]]; then
+            if [ "${BASH_REMATCH[1]}" = "problems" ]; then
+                printf '  %s%s%s%s%s\n' "$C_BAD" "${BASH_REMATCH[1]}" "$C_OFF" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+            else
+                printf '  %s%s%s%s%s\n' "$C_WARN" "${BASH_REMATCH[1]}" "$C_OFF" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+            fi
+            continue
+        fi
+        if [[ $line =~ $re_subopt ]]; then
+            printf '%s%s%s%s%s%s\n' "${BASH_REMATCH[1]}" "$C_CMD" "${BASH_REMATCH[2]}" "$C_OFF" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
+            continue
+        fi
+        printf '%s\n' "$line"
+    done
+}
+
 show_help() {
+    local fn=""
     case "${1:-}" in
-        "")      usage ;;
-        pull)    help_pull ;;
-        push)    help_push ;;
-        commit)  help_commit ;;
-        sync)    help_sync ;;
-        reset)   help_reset ;;
-        tidy)    help_tidy ;;
-        clone)   help_clone ;;
-        status)  help_status ;;
-        fetch)   help_fetch ;;
-        log)     help_log ;;
-        exec)    help_exec ;;
-        doctor)  help_doctor ;;
-        completion) help_completion ;;
-        list)    help_list ;;
-        config)  help_config ;;
+        "")      fn=usage ;;
+        pull)    fn=help_pull ;;
+        push)    fn=help_push ;;
+        commit)  fn=help_commit ;;
+        sync)    fn=help_sync ;;
+        reset)   fn=help_reset ;;
+        tidy)    fn=help_tidy ;;
+        clone)   fn=help_clone ;;
+        status)  fn=help_status ;;
+        fetch)   fn=help_fetch ;;
+        log)     fn=help_log ;;
+        exec)    fn=help_exec ;;
+        doctor)  fn=help_doctor ;;
+        completion) fn=help_completion ;;
+        list)    fn=help_list ;;
+        config)  fn=help_config ;;
         *)       die "$EX_USAGE" "no such command: $1 (see $PROG help)" ;;
     esac
+    setup_colour
+    if [ "$STYLED" -eq 1 ]; then
+        "$fn" | render_help
+    else
+        "$fn"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -8082,9 +8613,9 @@ run_line() {
         # shellcheck disable=SC2086  # a step is one or two words
         set -- $step
         if [ "$1" = "clone" ]; then
-            GH_BATCH_DECLINED="$TMP/declined" "$BASH" "$SELF" "$@" ${OPT_TOKENS[@]+"${OPT_TOKENS[@]}"}
+            GH_BATCH_STEP="$n/${#STEPS[@]}" GH_BATCH_DECLINED="$TMP/declined" "$BASH" "$SELF" "$@" ${OPT_TOKENS[@]+"${OPT_TOKENS[@]}"}
         else
-            GH_BATCH_DECLINED="$TMP/declined" "$BASH" "$SELF" "$@" ${OPT_TOKENS[@]+"${OPT_TOKENS[@]}"} \
+            GH_BATCH_STEP="$n/${#STEPS[@]}" GH_BATCH_DECLINED="$TMP/declined" "$BASH" "$SELF" "$@" ${OPT_TOKENS[@]+"${OPT_TOKENS[@]}"} \
                 -- ${ARGS[@]+"${ARGS[@]}"}
         fi
         rc=$?
@@ -8101,7 +8632,7 @@ run_line() {
 
 main() {
     case "${1:-}" in
-        ""|-h|--help)   usage; exit "$EX_OK" ;;
+        ""|-h|--help)   show_help ""; exit "$EX_OK" ;;
         --version|version) printf '%s %s\n' "$PROG" "$GH_BATCH_VERSION"; exit "$EX_OK" ;;
         -*)             die "$EX_USAGE" "the command comes first: $PROG <command> [options] (see $PROG help)" ;;
     esac
