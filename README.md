@@ -176,6 +176,8 @@ Proceed? [Y/n]
 
 The organisations that the account belongs to are read with it, and the repositories of each go to a folder of their own, which is asked for once.
 
+The transcripts above show the plain form written to a pipe or a notification; on a terminal each report adds rules, column headers, tree gutters, signs and colours (see [Terminal presentation](#terminal-presentation)).
+
 ## Installation
 
 There are three ways, and they can coexist.
@@ -219,6 +221,7 @@ Without that setting, every command works on the folders named on its command li
 | `commit` | Commit what is pending, asking for the message; `commit push` then pushes. |
 | `sync` | Pull, then push. |
 | `reset` | Set every branch to the one it follows on its server, safely: its commit is kept first, and commits that the server lacks are dropped only with `--discard-local`. |
+| `tidy` | Remove the backups and the kept files of runs older than a month. |
 | `clone` | Clone what is missing: a whole GitHub account with its organisations, or the entries of a layout file. |
 | `status` | Show what is pending in every repository, without touching the network. |
 | `fetch` | Look at the servers, change no file, say what `pull` would do. |
@@ -352,7 +355,7 @@ The command `gh-batch sync` runs the pull, prints its summary, then runs the pus
 
 ### Several commands on one line
 
-Commands can follow one another on one line, on the same repositories, each with its own report and its own question. They run in the order typed, as in the line `gh-batch pull commit push thesis` of the day above. Each command is the one described in its own section, with its plan, its guards and its confirmation: a line only spares the typing, never a question.
+Commands can follow one another on one line, on the same repositories, each with its own report and its own question. They run in the order typed, as in the line `gh-batch pull commit push thesis` of the day above. On a terminal each report's header carries a step badge (`[1/3]`, `[2/3]`, `[3/3]`). Each command is the one described in its own section, with its plan, its guards and its confirmation: a line only spares the typing, never a question.
 
 ```bash
 gh-batch pull commit push thesis notes   # bring both forward, commit with the message asked for, push
@@ -582,7 +585,30 @@ A problem makes the exit status 1: an operation left in progress, unresolved con
 
 ### list, config, completion
 
-The command `list` prints the names of the repositories found, their full paths with `--absolute`, or their layout with `--manifest`. The command `config` prints every setting with its value and its source. The command `completion bash` or `completion zsh` prints the completion script, which the installer puts in place.
+The command `list` prints the names of the repositories found (dimming parent folders on a terminal while staying plain in a pipe), their full paths with `--absolute`, or their layout with `--manifest`. The command `config` prints every setting with its value and its source, sizing its value column to fit long entries and grouping discovery, update, notification and clone settings on a terminal so that `git config` and environment overrides stand out from defaults:
+
+```text
+$ gh-batch config
+gh-batch 1.8.0, settings in force
+
+  root         ~/workspace                    git config
+  depth        3                              default
+  jobs         8                              default
+  timeout      300 s                          default
+  diverged     rebase                         git config
+  conflicts    server                         git config
+  commit       false                          default
+  confirm      true                           default
+  message      Work in progress, %d (%h)      default
+  machine      office                         git config
+  maxFileSize  50 MB                          default
+  maxNewFiles  200                            default
+  notify       (none)                         default
+  notifyOn     never                          default
+  orgs         true                           default
+```
+
+The command `completion bash` or `completion zsh` prints the completion script, which the installer puts in place.
 
 ## What gh-batch never does
 
@@ -649,7 +675,26 @@ A report opens with a line that names the command and the folders searched, and 
 | `unfinished`, `busy` | An operation is in progress; another git process holds the index. |
 | `skipped`, `unreadable` | Set aside by a setting; git cannot read the folder. |
 
-On a terminal the report is drawn for the eye. Its first line opens with the program and its command in a blue band, framed by a faint-blue horizontal rule, with a step badge (`[1/3]`) when several commands share a line, and the titles of its parts (the plan, the forks, the count) carry framed blue rules of their own. Repository tables open with subtle column headers when rows are shown. Every repository carries a sign and a semantic colour: a green tick for what was done, a faint dot for nothing to do, cyan for incoming commits, planned actions and active logs, amber for local work waiting (pending changes, stashes, commits to push), blue for tracking states (local only, no upstream, detached), and a bold red cross for what needs you. Nested repository names dim their parent folder while keeping the leaf bold, branches appear in magenta, `PUBLIC` marks stand out as a magenta badge, commits use the yellow of git, backup paths and commands to type appear in cyan after a faint label, and the details of a repository hang under its name behind a faint-blue tree gutter (`│` ending in `╰`). Multi-item attention and kept-aside callouts carry a coloured left accent bar, live progress draws a track bar with percentage and current repository, and `gh-batch help`, `gh-batch config`, interactive prompts and terminal diagnostics share the same styling. A long message is cut at a space and goes on under its column instead of running back to the left edge, while a command stays whole, so that it can be copied, and a run of some length says how long it took. The colours are the sixteen of the terminal, so they follow its theme: the report was drawn for Tokyo Night Moon, whose blue, magenta, cyan, green, yellow and red play these parts, and the bands, made of a theme colour reversed against the background, read on a light theme as well. A report written to a pipe or handed to a command keeps whole lines, without signs or colours, its lists marked with bullets; `--color never` and the variable `NO_COLOR` turn the colours off, and a terminal that is not UTF-8 gets letters in place of the signs and ASCII marks in place of the rules and gutters.
+### Terminal presentation
+
+On a terminal the output is drawn for the eye using only the sixteen colours of the terminal, so it follows your theme, light or dark. It was tuned for Tokyo Night Moon, where blue, cyan, magenta, green, amber and red take distinct semantic roles, and reversed bands (`gh-batch <command>`, `PUBLIC`) read cleanly against any background:
+
+| Role | Sign | Colour | Used for |
+|---|---|---|---|
+| Done | `✓` | green | `updated`, `rebased`, `merged`, `reset`, `pushed`, `committed`, `cloned`, `tidied`, `ok` |
+| Incoming or planned | `↓` `→` `●` | cyan | `behind`, `to do`, `commits` in `log`; copyable commands, flags and backup paths |
+| Local work waiting | `↑` `●` `⚠` | amber | `ahead`, `pending`, `stash`, `warning`, `Kept aside` (`◆`), commit hashes |
+| Tracking state | `○` | blue | `local only`, `no upstream`, `detached` |
+| Needs you | `✗` `⇅` | bold red | `diverged`, `conflict`, `blocked`, `rejected`, `not committed`, `failed`, `problem`, errors |
+| Quiet | `·` | faint | `up to date`, `level`, `clean`, `nothing`, `skipped`, `healthy` |
+| Branches and badges | | magenta | branch names; reversed magenta badge for `PUBLIC` repositories |
+| Layout chrome | `─` `│` `╰` | faint blue | header, section and summary rules; column headers (`STATE`, `REPOSITORY`, `BRANCH`, `DETAILS`); tree gutters |
+
+Every report opens with the command in a reversed blue band, a step badge (`[1/3]`) when several commands share a line, and a faint-blue rule underneath. Section headings (`Plan`, `Done`, `Forks`, `Around the repositories`) carry framed rules of their own, and repository tables show subtle uppercase column headers whenever at least one row is printed. Nested repository names (`teaching/exam-2026`) dim their parent folder while keeping the leaf name bold, and detail lines hang under the name behind a faint-blue tree gutter (`│` closing in `╰`), with parent folders dimmed in file lists. Multi-item `Needs you` and `Kept aside` blocks carry a coloured left accent bar (`▎`), summary counts align vertically with any duration of two seconds or more set faintly beside the heading, and live progress draws a track bar (`━`/`─`) with percentage, elapsed time and the active repository name.
+
+A long message wraps at spaces under its column instead of running back to the left edge, while wrapped detail and `log` continuation lines keep their proper style and copyable commands stay whole. The same visual language covers `gh-batch help` and every command help page, `gh-batch config`, `gh-batch list`, interactive prompts (`▸`), and terminal warnings and errors.
+
+A report written to a pipe or handed to a notification command keeps whole lines, no colour and plain bullets. `--color never`, `--no-color` and `NO_COLOR` turn styling off (`--color always` forces it), a non-UTF-8 terminal receives ASCII letters and rules in place of Unicode signs, and `--porcelain` is always plain tab-separated text.
 
 The exit status is 0 when nothing needs you, 1 when at least one repository needs you, 2 for a bad invocation, 3 when git or `gh` is missing or another `gh-batch` is at work, and 130 when the run was stopped by a signal. With `--porcelain` each repository is one line of four fields separated by tabs: the state, the path, the branch and the message.
 
